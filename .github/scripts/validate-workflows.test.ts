@@ -253,6 +253,9 @@ export function validateReusableRelease(yamlText: string): string[] {
       if (s.uses?.startsWith("oven-sh/setup-bun@")) {
         errors.push("reusable-release.yml: jobs.sign-and-release must NOT setup Bun");
       }
+      if (s.uses?.startsWith("actions/setup-node@") && s.with?.["package-manager-cache"] !== false) {
+        errors.push("reusable-release.yml: jobs.sign-and-release setup-node must set package-manager-cache: false");
+      }
       if (s.run) {
         const code = stripShellComments(s.run);
         if (FORBIDDEN_SIGN_RUN_RE.test(code)) {

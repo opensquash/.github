@@ -627,8 +627,8 @@ describe("opensquash/.github workflow & hygiene validation", () => {
 
     const profile = readFileSync(join(ROOT, "profile/README.md"), "utf8");
     expect(profile).toContain("https://squash.tools/work");
-    expect(profile).toContain("assistant-gm");
-    expect(profile).toContain("agm");
+    expect(profile).toContain("sleeper-gm");
+    expect(profile).toContain("sgm");
     const legacyPilotSlugRe = /[f]antasy[\s_.-]*[e]ngine/i;
     expect(profile).not.toMatch(legacyPilotSlugRe);
     expect(profile).not.toContain("index.html");

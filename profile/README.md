@@ -8,7 +8,7 @@ Browse the live tool catalog and project notes at [squash.tools/work](https://sq
 
 | Tool | CLI | Surfaces | Tier | License | Status | Summary |
 |---|---|---|---|---|---|---|
-| [`assistant-gm`](https://github.com/opensquash/assistant-gm) | `agm` | CLI, MCP, Web UI, Container, Chrome MV3 | OSPS Tier 1 | MIT | Pilot | Deterministic fantasy football Assistant GM: 4-factor copula Monte Carlo, FAAB auction shading, read-only cited MCP server, and zero-DOM-injection Chrome Side Panel. |
+| [`sleeper-gm`](https://github.com/opensquash/sleeper-gm) | `sgm` | CLI, MCP, Web UI, Container, Chrome MV3 | OSPS Tier 1 | MIT | Pilot | Deterministic Sleeper fantasy football GM: 4-factor copula Monte Carlo, FAAB auction shading, FantasyCalc & nflverse feeds, trade generator, read-only cited MCP server, and zero-DOM-injection Chrome Side Panel. |
 
 ## Engineering & Security Posture
 

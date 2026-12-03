@@ -1,0 +1,45 @@
+name: Reusable Release Please
+
+on:
+  workflow_call:
+    inputs:
+      release-type:
+        description: "Release strategy when not using config-file/manifest-file"
+        required: false
+        type: string
+        default: "node"
+      config-file:
+        description: "Optional path to release-please-config.json (disables release-type override)"
+        required: false
+        type: string
+        default: ""
+      manifest-file:
+        description: "Optional path to .release-please-manifest.json (disables release-type override)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  release-please:
+    name: Release Please
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Harden runner (egress blocked)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: api.github.com:443
+
+      - name: Run release-please
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ github.token }}
+          release-type: ${{ (inputs.config-file == '' && inputs.manifest-file == '') && inputs.release-type || '' }}
+          config-file: ${{ inputs.config-file }}
+          manifest-file: ${{ inputs.manifest-file }}

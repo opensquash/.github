@@ -1,0 +1,15 @@
+# opensquash/.github
+
+> Repository documentation and AI entry-point index.
+
+## Index
+
+- [AGENTS.md](AGENTS.md): Canonical contributor and coding-agent instructions
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): Community code of conduct
+- [CONTRIBUTING.md](CONTRIBUTING.md): Contribution guidelines, DCO, and commit conventions
+- [GOVERNANCE.md](GOVERNANCE.md): Project governance and maintainer process
+- [LICENSE](LICENSE): Repository software license
+- [README.md](README.md): Repository overview, quickstart, and usage guide
+- [SECURITY.md](SECURITY.md): Vulnerability disclosure policy and security SLAs
+- [SUPPORT.md](SUPPORT.md): Support channels and issue escalation guide
+- [profile/README.md](profile/README.md): Organization landing profile

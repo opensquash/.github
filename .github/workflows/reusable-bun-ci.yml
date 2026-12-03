@@ -1,0 +1,269 @@
+name: Reusable Bun CI
+
+on:
+  workflow_call:
+    inputs:
+      bun-version:
+        description: "Bun version to install (defaults to .bun-version or 1.4.5)"
+        required: false
+        type: string
+        default: ""
+      working-directory:
+        description: "Working directory for package install, typecheck, and tests"
+        required: false
+        type: string
+        default: "."
+      install:
+        description: "Whether to run bun install --frozen-lockfile when a lockfile is present"
+        required: false
+        type: boolean
+        default: true
+      typecheck-command:
+        description: "Typecheck command (empty skips typecheck)"
+        required: false
+        type: string
+        default: "bun run typecheck"
+      test-command:
+        description: "Test command (empty skips tests)"
+        required: false
+        type: string
+        default: "bun test"
+      llms-check-command:
+        description: "Optional llms.txt drift check command (auto-detects llms:check script when empty)"
+        required: false
+        type: string
+        default: ""
+      gate-command:
+        description: "Optional hygiene gate command (auto-detects gate script or runs generic checks when empty)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Bun CI
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve Bun version
+        id: bun-ver
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          INPUT_BUN_VERSION: ${{ inputs.bun-version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_BUN_VERSION" ]; then
+            ver="$INPUT_BUN_VERSION"
+          elif [ -f .bun-version ]; then
+            ver="$(tr -d '[:space:]' < .bun-version)"
+          elif [ -f "$GITHUB_WORKSPACE/.bun-version" ]; then
+            ver="$(tr -d '[:space:]' < "$GITHUB_WORKSPACE/.bun-version")"
+          else
+            ver="1.4.5"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ steps.bun-ver.outputs.version }}
+
+      - name: Install dependencies
+        if: ${{ inputs.install }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile
+          elif [ -f package.json ] && jq -e '((.dependencies // {}) + (.devDependencies // {}) + (.peerDependencies // {}) + (.optionalDependencies // {})) | length > 0' package.json >/dev/null; then
+            echo "::error::package.json declares dependencies without a committed bun.lock"
+            exit 1
+          else
+            echo "No bun.lock and no declared dependencies; skipping install"
+          fi
+
+      - name: Typecheck
+        if: ${{ inputs.typecheck-command != '' }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          CMD: ${{ inputs.typecheck-command }}
+        run: bash -euo pipefail -c "$CMD"
+
+      - name: Run tests
+        if: ${{ inputs.test-command != '' }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          CMD: ${{ inputs.test-command }}
+        run: bash -euo pipefail -c "$CMD"
+
+      - name: Check llms.txt drift
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          LLMS_CMD: ${{ inputs.llms-check-command }}
+        run: |
+          set -euo pipefail
+          if [ -n "$LLMS_CMD" ]; then
+            bash -euo pipefail -c "$LLMS_CMD"
+            exit 0
+          fi
+          if [ -f package.json ] && jq -e '.scripts["llms:check"] // empty' package.json >/dev/null; then
+            bun run llms:check
+            exit 0
+          fi
+          if [ -f llms.txt ]; then
+            bun -e '
+            import { existsSync, readFileSync } from "node:fs";
+            const raw = readFileSync("llms.txt", "utf8");
+            const lines = raw.trimEnd().split(/\r?\n/);
+            if (!lines[0]?.startsWith("# ")) throw new Error("llms.txt must start with H1 heading");
+            if (!lines.includes("## Index")) throw new Error("llms.txt missing ## Index section");
+            const entryPaths: string[] = [];
+            for (const line of lines) {
+              const m = /^- \[([^\]]+)\]\(([^)]+)\): .+$/.exec(line);
+              if (!m) continue;
+              if (m[1] !== m[2]) throw new Error(`llms.txt label/path mismatch: ${line}`);
+              if (!existsSync(m[2])) throw new Error(`llms.txt references missing file: ${m[2]}`);
+              entryPaths.push(m[2]);
+            }
+            const sorted = [...entryPaths].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+            for (let i = 0; i < entryPaths.length; i++) {
+              if (entryPaths[i] !== sorted[i]) {
+                throw new Error(`llms.txt entries are not lexicographically sorted near ${entryPaths[i]}`);
+              }
+            }
+            console.log(`llms.txt structural check passed (${entryPaths.length} entries)`);
+            '
+          else
+            echo "No llms.txt or llms:check script present; skipping"
+          fi
+
+      - name: Run custom gate command
+        if: ${{ inputs.gate-command != '' }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          GATE_CMD: ${{ inputs.gate-command }}
+        run: bash -euo pipefail -c "$GATE_CMD"
+
+      - name: Generic hygiene gate (open-gate compatible)
+        if: ${{ inputs.gate-command == '' }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          if [ -f package.json ] && jq -e '.scripts.gate // empty' package.json >/dev/null; then
+            bun run gate
+            exit 0
+          fi
+          cd "$GITHUB_WORKSPACE"
+          bun -e '
+          import { existsSync, readFileSync } from "node:fs";
+          import { basename } from "node:path";
+          const out = Bun.spawnSync(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+          if (out.exitCode !== 0) throw new Error("git ls-files failed");
+          const files = out.stdout.toString("utf8").split("\0").filter(Boolean);
+          const errors: string[] = [];
+
+          const bannedPaths = [
+            "CLAUDE.md",
+            ".github/copilot-instructions.md",
+            ".agents/plugins/",
+            ".agents/rules/",
+            ".claude/",
+            ".jules/",
+            ".gemini-kit/",
+            ".squish-checks/",
+          ];
+          for (const rel of files) {
+            for (const b of bannedPaths) {
+              if (b.endsWith("/") ? rel.startsWith(b) : rel === b) {
+                errors.push(`prohibited AI shim: ${rel}`);
+              }
+            }
+            if (rel.startsWith(".agents/teamwork/")) {
+              errors.push(`prohibited teamwork metadata tracked/present: ${rel}`);
+            }
+          }
+
+          if (existsSync("AGENTS.md")) {
+            const lines = readFileSync("AGENTS.md", "utf8").replace(/\r?\n$/, "").split("\n").length;
+            if (lines > 120) errors.push(`AGENTS.md exceeds 120 lines (${lines})`);
+          }
+
+          const sha40 = /^[0-9a-f]{40}$/;
+          const zeroSha = "0".repeat(40);
+          for (const rel of files.filter((f) => /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(f))) {
+            const doc = Bun.YAML.parse(readFileSync(rel, "utf8")) as any;
+            for (const job of Object.values(doc?.jobs ?? {}) as any[]) {
+              for (const u of [job?.uses, ...(job?.steps ?? []).map((s: any) => s?.uses)].filter(Boolean)) {
+                const ref = String(u).trim();
+                if (ref.startsWith("./") || ref.startsWith("../")) continue;
+                const sha = ref.slice(ref.lastIndexOf("@") + 1);
+                if (!sha40.test(sha) || sha === zeroSha) errors.push(`unpinned workflow uses in ${rel}: ${ref}`);
+              }
+            }
+          }
+
+          const dockerfiles = files.filter((f) => /^(?:Dockerfile(?:\..+)?|.+\.Dockerfile)$/i.test(basename(f)));
+          for (const df of dockerfiles) {
+            const aliases = new Set<string>();
+            for (const line of readFileSync(df, "utf8").split(/\r?\n/)) {
+              const m = /^FROM\s+(.+)$/i.exec(line.trim());
+              if (!m) continue;
+              const toks = m[1].split(/\s+/).filter((t) => !t.startsWith("--"));
+              const img = toks[0] ?? "";
+              if (toks[1]?.toUpperCase() === "AS" && toks[2]) aliases.add(toks[2].toLowerCase());
+              if (img.toLowerCase() === "scratch" || aliases.has(img.toLowerCase())) continue;
+              if (/:latest(?:@|$)/i.test(img) || !/@sha256:[0-9a-f]{64}$/.test(img)) {
+                errors.push(`unpinned Dockerfile base in ${df}: ${img}`);
+              }
+            }
+          }
+          if (dockerfiles.length > 0) {
+            if (!existsSync(".dockerignore")) {
+              errors.push("missing .dockerignore alongside Dockerfile");
+            } else {
+              const rules = readFileSync(".dockerignore", "utf8").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+              const hasEnv = rules.some((r) => /^\.?env\*?$/.test(r) || r.includes(".env"));
+              const ignoresLicense = rules.some((r) => r.toUpperCase() === "LICENSE");
+              if (!hasEnv) errors.push(".dockerignore must exclude .env*");
+              if (ignoresLicense) errors.push(".dockerignore must NOT exclude LICENSE");
+            }
+          }
+
+          const detectors: Array<[string, RegExp]> = [
+            ["tailnet-host", /\.[t]s\.net\b/i],
+            ["tailnet-cgnat", /(?<![\w.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![\w.])/],
+            ["private-tilde", /~\/[s]quish\b/i],
+            ["aws-key", /\bA[K]IA[0-9A-Z]{16}\b/],
+            ["github-token", /\bg[h][pousr]_[A-Za-z0-9_]{20,}\b/],
+            ["private-key", /-----BEGIN (?:[R]SA |[E]C |[O]PENSSH |[D]SA |[P]GP )?PRIVATE [K]EY-----/],
+          ];
+          for (const rel of files) {
+            if (rel.startsWith(".github/workflows/")) continue;
+            const buf = readFileSync(rel);
+            if (buf.subarray(0, 8192).includes(0)) continue;
+            const text = buf.toString("utf8");
+            for (const [name, re] of detectors) {
+              if (re.test(text)) errors.push(`${name} detected in ${rel}`);
+            }
+          }
+
+          if (errors.length > 0) {
+            for (const e of errors) console.error(`::error::${e}`);
+            process.exit(1);
+          }
+          console.log(`Generic hygiene gate passed (${files.length} files checked)`);
+          '

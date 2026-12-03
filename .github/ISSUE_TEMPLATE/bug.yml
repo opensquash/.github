@@ -1,0 +1,59 @@
+name: Bug report
+description: Report a bug, crash, or unexpected behavior
+title: "[Bug]: "
+labels:
+  - bug
+  - triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security notice:** Do **not** submit security vulnerabilities in public issues. Use the repository's **Security -> Advisories -> Report a vulnerability** form (`SECURITY.md`) instead. Scrub any secrets, personal handles, or private config values before posting.
+  - type: input
+    id: repository
+    attributes:
+      label: Repository / Component
+      description: Which opensquash repository and surface is affected?
+      placeholder: assistant-gm (CLI / MCP / Web UI / Container / Extension)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands or inputs to reproduce the issue using synthetic data.
+      placeholder: |
+        1. Run `agm ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Command output or logs
+      description: Paste relevant stderr/stdout or exit codes (scrub private data first).
+      render: shell
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit SHA
+      description: Output of `--version` or `git rev-parse --short HEAD`
+      placeholder: v0.1.0 / abc1234
+    validations:
+      required: false
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Bun version (`bun --version`), and install method (source / binary / container).
+    validations:
+      required: false

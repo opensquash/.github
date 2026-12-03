@@ -1,0 +1,35 @@
+name: Feature Request
+description: Propose a new capability or improvement
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: input
+    id: repository
+    attributes:
+      label: Repository / Component
+      description: Which opensquash repository or workflow does this apply to?
+      placeholder: assistant-gm / opensquash/.github
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow gap, safety boundary, or user need does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI flag, schema, workflow input, or behavior you want.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional notes on existing workarounds or tradeoffs.
+    validations:
+      required: false

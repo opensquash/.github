@@ -1,0 +1,483 @@
+name: Reusable Security
+
+on:
+  workflow_call:
+    inputs:
+      dockerfile-path:
+        description: "Path to Dockerfile/Containerfile for Hadolint (skipped if absent)"
+        required: false
+        type: string
+        default: "Dockerfile"
+      run-bun-audit:
+        description: "Whether to run bun audit dependency check"
+        required: false
+        type: boolean
+        default: true
+      run-codeql:
+        description: "Whether to run CodeQL javascript-typescript analysis"
+        required: false
+        type: boolean
+        default: true
+      run-scorecard:
+        description: "Whether to run OpenSSF Scorecard on non-PR events"
+        required: false
+        type: boolean
+        default: true
+      kev-enforce:
+        description: "Fail the sbom-kev job on CISA KEV hits or unreachable KEV feed (always true on schedule/workflow_dispatch)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  codeql:
+    name: CodeQL
+    if: ${{ inputs.run-codeql }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: javascript-typescript
+          build-mode: none
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: "/language:javascript-typescript"
+
+  zizmor:
+    name: Workflow Audit (zizmor)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Audit workflows with zizmor (Rust, zero Python)
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          inputs: .github/workflows
+          min-severity: high
+          advanced-security: "false"
+          annotations: "true"
+          fail-on-no-inputs: "false"
+
+  secret-scan:
+    name: Secret Scanning
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TRUFFLEHOG_VERSION: "3.97.8"
+      TRUFFLEHOG_SHA256_LINUX_AMD64: 8f71019bcb8c6c44242b6e34f68c3755f8f9c8496d3063b7a8b5626fb9bff220
+      TRUFFLEHOG_SHA256_LINUX_ARM64: 5145332e23582ccda55651b18162e5b88f21411e65385a0df8d82753654208b7
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install TruffleHog (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)        arch=amd64; sum="$TRUFFLEHOG_SHA256_LINUX_AMD64" ;;
+            aarch64|arm64) arch=arm64; sum="$TRUFFLEHOG_SHA256_LINUX_ARM64" ;;
+            *) echo "::error::unsupported runner arch $(uname -m)"; exit 1 ;;
+          esac
+          tarball="trufflehog_${TRUFFLEHOG_VERSION}_linux_${arch}.tar.gz"
+          bindir="$RUNNER_TEMP/trufflehog-bin"
+          mkdir -p "$bindir"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}/${tarball}"
+          echo "${sum}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$bindir" trufflehog
+          echo "$bindir" >> "$GITHUB_PATH"
+          "$bindir/trufflehog" --version
+
+      - name: TruffleHog — PR commits since base (verified secrets only)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          trufflehog git file://. --since-commit "$BASE_SHA" --branch HEAD \
+            --only-verified --fail --no-update
+
+      - name: TruffleHog — pushed commits (verified secrets only)
+        if: github.event_name == 'push'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -n "${BEFORE_SHA:-}" ] \
+            && ! printf '%s' "$BEFORE_SHA" | grep -Eq '^0+$' \
+            && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            trufflehog git file://. --since-commit "$BEFORE_SHA" --branch HEAD \
+              --only-verified --fail --no-update
+          else
+            echo "No usable push base; scanning full git history"
+            trufflehog git file://. --only-verified --fail --no-update
+          fi
+
+      - name: TruffleHog — full git history
+        if: github.event_name != 'pull_request' && github.event_name != 'push'
+        run: |
+          set -euo pipefail
+          trufflehog git file://. --only-verified --fail --no-update
+
+  dependency-audit:
+    name: Dependency Audit
+    if: ${{ inputs.run-bun-audit }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve Bun version
+        id: bun-ver
+        run: |
+          set -euo pipefail
+          if [ -f .bun-version ]; then
+            echo "version=$(tr -d '[:space:]' < .bun-version)" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=1.4.5" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ steps.bun-ver.outputs.version }}
+
+      - name: Install dependencies and run bun audit
+        run: |
+          set -euo pipefail
+          if [ ! -f bun.lock ] && [ ! -f bun.lockb ]; then
+            echo "No bun.lock present; skipping dependency audit"
+            exit 0
+          fi
+          bun install --frozen-lockfile
+          for i in 1 2 3; do
+            bun audit --audit-level=moderate && break || {
+              if [ "$i" -lt 3 ]; then
+                echo "bun audit failed. Retrying..."
+                sleep 5
+              else
+                exit 1
+              fi
+            }
+          done
+
+  hadolint:
+    name: Hadolint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for Dockerfile
+        id: check
+        env:
+          DOCKERFILE_PATH: ${{ inputs.dockerfile-path }}
+        run: |
+          set -euo pipefail
+          if [ -n "$DOCKERFILE_PATH" ] && [ -f "$DOCKERFILE_PATH" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No Dockerfile at '$DOCKERFILE_PATH'; skipping Hadolint"
+          fi
+
+      - name: Run Hadolint
+        if: ${{ steps.check.outputs.exists == 'true' }}
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: ${{ inputs.dockerfile-path }}
+          failure-threshold: error
+
+  sbom-kev:
+    name: SBOM + CISA KEV
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES: "true"
+      SYFT_CHECK_FOR_APP_UPDATE: "false"
+      GRYPE_CHECK_FOR_APP_UPDATE: "false"
+      KEV_ENFORCE: ${{ (inputs.kev-enforce || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'true' || 'false' }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve Bun version
+        id: bun-ver
+        run: |
+          set -euo pipefail
+          if [ -f .bun-version ]; then
+            echo "version=$(tr -d '[:space:]' < .bun-version)" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=1.4.5" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ steps.bun-ver.outputs.version }}
+
+      - name: Install frozen dependencies (for SBOM license metadata)
+        continue-on-error: ${{ env.KEV_ENFORCE != 'true' }}
+        run: |
+          set -euo pipefail
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile
+          fi
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/source.cdx.json
+          upload-artifact: "false"
+          upload-release-assets: "false"
+
+      - name: Scan SBOM with Grype
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          sbom: ${{ runner.temp }}/source.cdx.json
+          output-format: json
+          output-file: ${{ runner.temp }}/grype.json
+          fail-build: "false"
+
+      - name: Fetch CISA KEV catalog
+        id: kev
+        continue-on-error: ${{ env.KEV_ENFORCE != 'true' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kev.json"
+          for url in \
+            https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json \
+            https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json; do
+            if curl -fsSL --retry 3 --max-time 60 -o "$out" "$url" \
+              && jq -e '.vulnerabilities | type == "array" and length > 0' "$out" >/dev/null; then
+              echo "path=$out" >> "$GITHUB_OUTPUT"
+              echo "Loaded CISA KEV $(jq -r .catalogVersion "$out") from $url"
+              exit 0
+            fi
+            echo "::warning::KEV catalog fetch failed: $url"
+          done
+          if [ "$KEV_ENFORCE" = "true" ]; then
+            echo "::error::CISA KEV catalog unavailable; a blocking run cannot prove KEV-clean"
+            exit 1
+          fi
+          echo "::warning::CISA KEV catalog unavailable; checking Grype KEV annotations only"
+
+      - name: CISA KEV intersection gate & summary
+        if: success() || failure()
+        continue-on-error: ${{ env.KEV_ENFORCE != 'true' }}
+        env:
+          GRYPE_JSON: ${{ runner.temp }}/grype.json
+          KEV_JSON: ${{ steps.kev.outputs.path }}
+        run: |
+          set -euo pipefail
+          bun -e '
+          import { appendFileSync, existsSync, readFileSync } from "node:fs";
+          const grypePath = process.env.GRYPE_JSON!;
+          const kevPath = process.env.KEV_JSON || "";
+          const enforce = process.env.KEV_ENFORCE === "true";
+          if (!existsSync(grypePath)) throw new Error(`Missing Grype JSON at ${grypePath}`);
+          const doc = JSON.parse(readFileSync(grypePath, "utf8"));
+          if (!Array.isArray(doc.matches)) throw new Error("Grype JSON has no matches array");
+
+          let catalog: { catalogVersion?: string; vulnerabilities?: Array<{ cveID?: string }> } | undefined;
+          if (kevPath && existsSync(kevPath)) {
+            catalog = JSON.parse(readFileSync(kevPath, "utf8"));
+            if (!Array.isArray(catalog?.vulnerabilities) || catalog.vulnerabilities.length === 0) {
+              throw new Error("CISA KEV catalog has no vulnerabilities array");
+            }
+          }
+          if (enforce && !catalog) {
+            console.error("::error::KEV enforcement requires readable CISA KEV catalog");
+            process.exit(1);
+          }
+
+          const kevSet = new Set(
+            (catalog?.vulnerabilities ?? [])
+              .map((v) => String(v.cveID ?? "").toUpperCase())
+              .filter(Boolean),
+          );
+          const CVE_RE = /^CVE-\d{4}-\d{4,}$/i;
+          const hasGrypeKev = (m: any): boolean => {
+            const f = m?.knownExploited ?? m?.known_exploited;
+            if (Array.isArray(f)) return f.length > 0;
+            if (f && typeof f === "object") return true;
+            return f === true;
+          };
+          const collectCves = (m: any): string[] => {
+            const out: string[] = [];
+            if (typeof m?.id === "string" && CVE_RE.test(m.id)) out.push(m.id.toUpperCase());
+            const f = m?.knownExploited ?? m?.known_exploited;
+            const entries = Array.isArray(f) ? f : f && typeof f === "object" ? [f] : [];
+            for (const e of entries) {
+              if (typeof e?.cve === "string" && CVE_RE.test(e.cve)) out.push(e.cve.toUpperCase());
+            }
+            for (const e of m?.epss ?? []) {
+              if (typeof e?.cve === "string" && CVE_RE.test(e.cve)) out.push(e.cve.toUpperCase());
+            }
+            return out;
+          };
+
+          const seen = new Set<string>();
+          const bySeverity: Record<string, number> = {};
+          const hits = new Map<string, { id: string; cves: string[]; pkg: string; sev: string; src: string }>();
+          for (const m of doc.matches) {
+            const id = String(m.vulnerability?.id ?? "unknown");
+            const pkg = `${m.artifact?.name ?? "unknown"}@${m.artifact?.version ?? "unknown"}`;
+            const key = `${id} ${pkg}`;
+            const sev = String(m.vulnerability?.severity || "Unknown");
+            if (!seen.has(key)) {
+              seen.add(key);
+              bySeverity[sev] = (bySeverity[sev] ?? 0) + 1;
+            }
+            const metas = [m.vulnerability, ...(m.relatedVulnerabilities ?? [])];
+            const byGrype = metas.some(hasGrypeKev);
+            const cves = [...new Set(metas.flatMap(collectCves))].sort();
+            const cisaCves = cves.filter((c) => kevSet.has(c));
+            if (byGrype || cisaCves.length > 0) {
+              const src = byGrype && cisaCves.length > 0 ? "both" : byGrype ? "grype" : "cisa";
+              hits.set(key, { id, cves: cisaCves.length > 0 ? cisaCves : cves, pkg, sev, src });
+            }
+          }
+
+          const lines = [
+            "### SBOM + CISA KEV Gate",
+            `Mode: ${enforce ? "blocking" : "report only"}. ${catalog ? `CISA KEV ${catalog.catalogVersion ?? "unknown"}` : "CISA KEV unavailable (Grype marking only)"}.`,
+            "",
+            "| Severity | Matches |",
+            "|---|---|",
+            ...Object.entries(bySeverity).map(([s, n]) => `| ${s} | ${n} |`),
+            `| **Total** | ${seen.size} |`,
+            "",
+            `**KEV hits: ${hits.size}**`,
+            "",
+          ];
+          const summary = lines.join("\n");
+          console.log(summary);
+          if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
+          for (const h of hits.values()) {
+            const lvl = enforce ? "error" : "warning";
+            console.log(`::${lvl}::KEV-listed ${h.id} (${h.cves.join(", ")}) in ${h.pkg} [${h.src}]`);
+          }
+          if (enforce && hits.size > 0) process.exit(1);
+          '
+
+      - name: Upload SBOM and Grype artifacts
+        if: success() || failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sbom-kev-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/source.cdx.json
+            ${{ runner.temp }}/grype.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  scorecard:
+    name: OpenSSF Scorecard
+    if: ${{ inputs.run-scorecard && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      statuses: read
+      security-events: write
+      id-token: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run OpenSSF Scorecard
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: ${{ github.event.repository.private != true }}
+
+      - name: Upload Scorecard SARIF artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: scorecard-sarif-${{ github.run_id }}
+          path: results.sarif
+          retention-days: 5
+
+      - name: Upload Scorecard SARIF to Code Scanning
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: results.sarif

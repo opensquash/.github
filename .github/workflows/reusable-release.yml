@@ -1,0 +1,424 @@
+name: Reusable Release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Existing semver release tag (for example v1.2.3 or v1.0.0-rc.1)"
+        required: true
+        type: string
+      entrypoint:
+        description: "Bun CLI entrypoint for bun build --compile"
+        required: false
+        type: string
+        default: "src/cli.ts"
+      binary-name:
+        description: "Compiled binary base name (empty skips binary compilation)"
+        required: false
+        type: string
+        default: ""
+      targets:
+        description: "Comma-separated bun build --compile targets"
+        required: false
+        type: string
+        default: "bun-linux-x64,bun-linux-arm64,bun-darwin-arm64"
+      pack-npm:
+        description: "Create an npm package tarball (.tgz) via bun pm pack"
+        required: false
+        type: boolean
+        default: false
+      publish-npm:
+        description: "Publish pre-packed tarball to npm with --provenance (requires OIDC Trusted Publishing or NPM_TOKEN)"
+        required: false
+        type: boolean
+        default: false
+      push-oci:
+        description: "Build and push multi-arch OCI container image to GHCR"
+        required: false
+        type: boolean
+        default: false
+      oci-image:
+        description: "Target OCI image reference (for example ghcr.io/opensquash/assistant-gm)"
+        required: false
+        type: string
+        default: ""
+      dockerfile-path:
+        description: "Path to Dockerfile/Containerfile when push-oci is enabled"
+        required: false
+        type: string
+        default: "Dockerfile"
+    secrets:
+      NPM_TOKEN:
+        description: "Optional npm publish token (omit when using npm OIDC Trusted Publishing)"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build, Verify & SBOM
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES: "true"
+      SYFT_CHECK_FOR_APP_UPDATE: "false"
+      GRYPE_CHECK_FOR_APP_UPDATE: "false"
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Validate release tag format
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::tag must match vX.Y.Z or vX.Y.Z-pre, got: $TAG"
+            exit 1
+          fi
+
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Resolve Bun version
+        id: bun-ver
+        run: |
+          set -euo pipefail
+          if [ -f .bun-version ]; then
+            echo "version=$(tr -d '[:space:]' < .bun-version)" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=1.4.5" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Bun (no cache)
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ steps.bun-ver.outputs.version }}
+          no-cache: true
+
+      - name: Install frozen dependencies
+        run: |
+          set -euo pipefail
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile
+          fi
+
+      - name: Typecheck & test
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dist"
+          if [ -f package.json ]; then
+            if jq -e '.scripts.typecheck // empty' package.json >/dev/null; then
+              bun run typecheck
+            elif jq -e '.scripts.check // empty' package.json >/dev/null; then
+              bun run check
+            fi
+            if jq -e '.scripts.test // empty' package.json >/dev/null; then
+              bun run test
+            fi
+          fi
+
+      - name: Cross-compile Bun binaries
+        if: ${{ inputs.binary-name != '' }}
+        env:
+          TAG: ${{ inputs.tag }}
+          ENTRYPOINT: ${{ inputs.entrypoint }}
+          BINARY_NAME: ${{ inputs.binary-name }}
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$ENTRYPOINT" ]; then
+            echo "::error::entrypoint not found: $ENTRYPOINT"
+            exit 1
+          fi
+          IFS=',' read -ra target_list <<< "$TARGETS"
+          for raw_target in "${target_list[@]}"; do
+            target="$(printf '%s' "$raw_target" | tr -d '[:space:]')"
+            [ -n "$target" ] || continue
+            ext=""
+            case "$target" in
+              *windows*) ext=".exe" ;;
+            esac
+            out="${BINARY_NAME}-${TAG}-${target}${ext}"
+            echo "Compiling $target -> $out"
+            bun build "$ENTRYPOINT" --compile --target="$target" \
+              --outfile="$RUNNER_TEMP/dist/$out"
+          done
+
+      - name: Pack npm tarball
+        if: ${{ inputs.pack-npm || inputs.publish-npm }}
+        run: |
+          set -euo pipefail
+          bun pm pack --destination "$RUNNER_TEMP/dist" --ignore-scripts
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/dist/${{ github.event.repository.name }}-${{ inputs.tag }}-source.cdx.json
+          upload-artifact: "false"
+          upload-release-assets: "false"
+
+      - name: Scan SBOM with Grype
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          sbom: ${{ runner.temp }}/dist/${{ github.event.repository.name }}-${{ inputs.tag }}-source.cdx.json
+          output-format: json
+          output-file: ${{ runner.temp }}/grype.json
+          fail-build: "false"
+
+      - name: Fetch CISA KEV catalog (blocking)
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kev.json"
+          for url in \
+            https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json \
+            https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json; do
+            if curl -fsSL --retry 3 --max-time 60 -o "$out" "$url" \
+              && jq -e '.vulnerabilities | type == "array" and length > 0' "$out" >/dev/null; then
+              echo "Loaded CISA KEV $(jq -r .catalogVersion "$out") from $url"
+              exit 0
+            fi
+            echo "::warning::KEV catalog fetch failed: $url"
+          done
+          echo "::error::CISA KEV catalog unavailable; release cannot be proven KEV-clean"
+          exit 1
+
+      - name: Enforce CISA KEV gate
+        env:
+          GRYPE_JSON: ${{ runner.temp }}/grype.json
+          KEV_JSON: ${{ runner.temp }}/kev.json
+        run: |
+          set -euo pipefail
+          bun -e '
+          import { appendFileSync, readFileSync } from "node:fs";
+          const grype = JSON.parse(readFileSync(process.env.GRYPE_JSON!, "utf8"));
+          const kev = JSON.parse(readFileSync(process.env.KEV_JSON!, "utf8"));
+          if (!Array.isArray(grype.matches)) throw new Error("Grype JSON missing matches array");
+          if (!Array.isArray(kev.vulnerabilities) || kev.vulnerabilities.length === 0) {
+            throw new Error("CISA KEV catalog missing vulnerabilities array");
+          }
+          const kevIds = new Set(
+            kev.vulnerabilities.map((v: any) => String(v.cveID || "").toUpperCase()).filter(Boolean)
+          );
+          const CVE_RE = /^CVE-\d{4}-\d{4,}$/i;
+          const hasGrypeKev = (m: any): boolean => {
+            const f = m?.knownExploited ?? m?.known_exploited;
+            if (Array.isArray(f)) return f.length > 0;
+            if (f && typeof f === "object") return true;
+            return f === true;
+          };
+          const collectCves = (m: any): string[] => {
+            const out: string[] = [];
+            if (typeof m?.id === "string" && CVE_RE.test(m.id)) out.push(m.id.toUpperCase());
+            const f = m?.knownExploited ?? m?.known_exploited;
+            const entries = Array.isArray(f) ? f : f && typeof f === "object" ? [f] : [];
+            for (const e of entries) {
+              if (typeof e?.cve === "string" && CVE_RE.test(e.cve)) out.push(e.cve.toUpperCase());
+            }
+            for (const e of m?.epss ?? []) {
+              if (typeof e?.cve === "string" && CVE_RE.test(e.cve)) out.push(e.cve.toUpperCase());
+            }
+            return out;
+          };
+          const hits: string[] = [];
+          for (const match of grype.matches) {
+            const metas = [match.vulnerability, ...(match.relatedVulnerabilities ?? [])];
+            const flagged = metas.some(hasGrypeKev);
+            const cves = [...new Set(metas.flatMap(collectCves))];
+            const cisaHits = cves.filter((c) => kevIds.has(c));
+            if (flagged || cisaHits.length > 0) {
+              const id = match.vulnerability?.id ?? "unknown";
+              const pkg = `${match.artifact?.name ?? "unknown"}@${match.artifact?.version ?? "unknown"}`;
+              hits.push(`${id} (${(cisaHits.length ? cisaHits : cves).join(", ") || "grype-kev"}) in ${pkg}`);
+            }
+          }
+          const summary = `### Release CISA KEV Gate\n- Catalog: \`${kev.catalogVersion ?? "unknown"}\`\n- Matches scanned: ${grype.matches.length}\n- KEV hits: ${hits.length}\n`;
+          if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+          console.log(summary);
+          if (hits.length > 0) {
+            for (const h of hits) console.error(`::error::KEV-listed vulnerability: ${h}`);
+            process.exit(1);
+          }
+          '
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dist"
+          rm -f SHA256SUMS.txt
+          mapfile -t files < <(find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no release artifacts staged in dist"
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-dist
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-and-release:
+    name: Attest & Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Harden runner (egress blocked)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            uploads.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            raw.githubusercontent.com:443
+            token.actions.githubusercontent.com:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+            search.sigstore.dev:443
+            timestamp.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+            registry.npmjs.org:443
+            nodejs.org:443
+            *.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+
+      - name: Download verified build artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-dist
+          path: ${{ runner.temp }}/release
+
+      - name: Verify SHA-256 checksums
+        working-directory: ${{ runner.temp }}/release
+        run: sha256sum --check --strict SHA256SUMS.txt
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: ${{ runner.temp }}/release/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+
+      - name: Setup Node.js for npm provenance publish
+        if: ${{ inputs.publish-npm }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Publish pre-packed tarball to npm with provenance
+        if: ${{ inputs.publish-npm }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_DIR: ${{ runner.temp }}/release
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tarballs=("$RELEASE_DIR"/*.tgz)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "::error::expected exactly 1 .tgz tarball in $RELEASE_DIR, found ${#tarballs[@]}"
+            exit 1
+          fi
+          npm publish "${tarballs[0]}" --provenance --access public --ignore-scripts
+
+  publish-oci:
+    name: Build, Push & Attest OCI Image
+    needs: build
+    if: ${{ inputs.push-oci && inputs.oci-image != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Normalize OCI image reference
+        id: oci-ref
+        env:
+          OCI_IMAGE: ${{ inputs.oci-image }}
+        run: |
+          set -euo pipefail
+          echo "image=$(printf '%s' "$OCI_IMAGE" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.oci-ref.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ inputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }}
+            type=raw,value=latest,enable=${{ !contains(inputs.tag, '-') }}
+
+      - name: Build and push multi-arch OCI image
+        id: docker-build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ inputs.dockerfile-path }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          no-cache: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Attest OCI image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.oci-ref.outputs.image }}
+          subject-digest: ${{ steps.docker-build.outputs.digest }}
+          push-to-registry: true
